@@ -18,7 +18,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "player"]
+          "enum": ["admin", "editor", "player"]
         },
         "createdAt": {
           "type": "string",
@@ -463,6 +463,88 @@
         }
       },
       "required": ["uid", "createdAt"]
+    },
+    "CaseEditProposal": {
+      "title": "CaseEditProposal",
+      "description": "Pending or reviewed case modification submitted by an editor account for admin approval.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "targetCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "submittedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "submittedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "proposedCase": {
+          "type": "object"
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "reviewedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "caseId",
+        "targetTitle",
+        "targetCode",
+        "submittedByUid",
+        "submittedByName",
+        "summary",
+        "status",
+        "proposedCase",
+        "reviewNote",
+        "reviewedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -501,6 +583,10 @@
     "/communities/{communityId}": {
       "schema": { "$ref": "#/entities/CommunityTemplate" },
       "description": "Reusable communities (town map + locations + persons) managed exclusively by admins."
+    },
+    "/caseProposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/CaseEditProposal" },
+      "description": "Case edit proposals submitted by editor accounts and approved/rejected by admins."
     }
   }
 }

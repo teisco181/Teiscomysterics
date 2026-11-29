@@ -2,8 +2,10 @@ import React, { useMemo, useState } from 'react';
 import {
   Briefcase,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Database,
   Download,
@@ -18,21 +20,29 @@ import {
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Send,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Stamp,
   Trash2,
   Upload,
+  UserCog,
   UserPlus,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { BackupBundle } from '../firebaseStore.ts';
 import {
   FP_COLS,
   FP_ROWS,
+  type AuthUser,
+  type CaseEditProposal,
   type CaseFile,
   type CommunityTemplate,
   type EvidenceCategory,
@@ -42,12 +52,16 @@ import {
   type MapTemplate,
   type Person,
   type PersonStatus,
+  type UserAccountSummary,
+  type UserRole,
 } from '../types.ts';
 import {
   cloneMatrix,
+  compareFingerprints,
   createEmptyMatrix,
   createSmudgedTrace,
   generateFingerprintPreset,
+  generateMatchedFingerprintTrace,
 } from '../utils/fingerprint.ts';
 import { resolveAssetUrl } from '../utils/assetUrl.ts';
 import {
@@ -67,7 +81,16 @@ export type MakerTab =
   | 'vingerafdrukken'
   | 'bewijsstukken';
 
-interface MakerStudioProps {
+export interface MakerStudioProps {
+  currentUser: AuthUser;
+  userAccounts: UserAccountSummary[];
+  onChangeUserRole: (targetUid: string, nextRole: UserRole) => Promise<void>;
+  caseProposals: CaseEditProposal[];
+  onSubmitProposal: (summary: string) => Promise<void>;
+  onApproveProposal: (proposal: CaseEditProposal, reviewNote?: string) => Promise<void>;
+  onRejectProposal: (proposal: CaseEditProposal, reviewNote?: string) => Promise<void>;
+  onDeleteProposal: (proposalId: string) => Promise<void>;
+  onPreviewProposal: (proposal: CaseEditProposal) => void;
   activeTab: MakerTab;
   onChangeTab: (tab: MakerTab) => void;
   cases: CaseFile[];
@@ -76,6 +99,7 @@ interface MakerStudioProps {
   onUpdateDraft: (next: CaseFile) => void;
   onSaveCase: (overrideCase?: CaseFile) => Promise<void>;
   onCreateCase: () => Promise<void>;
+  onDuplicateCase: (sourceCase: CaseFile) => Promise<void>;
   onDeleteCase: (caseId: string) => Promise<void>;
   onOpenPrintDossier: () => void;
   isDirty: boolean;
@@ -118,6 +142,15 @@ const PRESET_PORTRAITS = [
 ];
 
 export const MakerStudio: React.FC<MakerStudioProps> = ({
+  currentUser,
+  userAccounts,
+  onChangeUserRole,
+  caseProposals,
+  onSubmitProposal,
+  onApproveProposal,
+  onRejectProposal,
+  onDeleteProposal,
+  onPreviewProposal,
   activeTab,
   onChangeTab,
   cases,
@@ -126,6 +159,7 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
   onUpdateDraft,
   onSaveCase,
   onCreateCase,
+  onDuplicateCase,
   onDeleteCase,
   onOpenPrintDossier,
   isDirty,
@@ -145,6 +179,7 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
   onExportBackup,
   onImportBackup,
 }) => {
+  const isAdmin = currentUser.role === 'admin';
   const [copiedCode, setCopiedCode] = useState(false);
   const [selectedPersonId, setSelectedPersonId] = useState<string>(
     activeCase.persons?.[0]?.id ?? ''
@@ -179,6 +214,42 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
   const [stampCrop, setStampCrop] = useState<'full' | 'left' | 'right' | 'top' | 'bottom'>(
     'full'
   );
+
+  // Custom matching fingerprint generator modal state
+  const [showMatchGeneratorModal, setShowMatchGeneratorModal] = useState(false);
+  const [matchTargetMap, setMatchTargetMap] = useState<Record<string, number>>({});
+  const [matchSeed, setMatchSeed] = useState(1);
+  const [matchStampLabel, setMatchStampLabel] = useState('');
+
+  // Roles & co-maker proposal management state
+  const [userSearch, setUserSearch] = useState('');
+  const [roleBusyUid, setRoleBusyUid] = useState<string | null>(null);
+  const [roleMessage, setRoleMessage] = useState<string | null>(null);
+  const [proposalBusyId, setProposalBusyId] = useState<string | null>(null);
+  const [proposalNotes, setProposalNotes] = useState<Record<string, string>>({});
+  const [showSubmitProposalModal, setShowSubmitProposalModal] = useState(false);
+  const [proposalSummaryInput, setProposalSummaryInput] = useState('');
+  const [proposalSubmitError, setProposalSubmitError] = useState<string | null>(null);
+
+  const pendingProposals = useMemo(
+    () => caseProposals.filter((p) => p.status === 'pending'),
+    [caseProposals]
+  );
+
+  const myProposals = useMemo(
+    () => caseProposals.filter((p) => p.submittedByUid === currentUser.id),
+    [caseProposals, currentUser.id]
+  );
+
+  const filteredUserAccounts = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return userAccounts;
+    return userAccounts.filter(
+      (u) =>
+        u.displayName.toLowerCase().includes(q) ||
+        u.uid.toLowerCase().includes(q)
+    );
+  }, [userAccounts, userSearch]);
 
   // Vingerafdrukken tab search, filter & grouping
   const [fpSearch, setFpSearch] = useState('');
@@ -580,6 +651,110 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
     setSelectedStampId(remaining[0]?.id ?? '');
   };
 
+  const openMatchGeneratorModal = () => {
+    if (!selectedEvidence) return;
+    const defaultPersonId =
+      activeCase.persons.find((p) => p.id === stampSourcePersonId)?.id ??
+      activeCase.persons[0]?.id ??
+      '';
+    setMatchTargetMap(defaultPersonId ? { [defaultPersonId]: 80 } : {});
+    const stampIdx = selectedEvidence.stamps.length + 1;
+    const letter = String.fromCharCode(64 + stampIdx);
+    setMatchStampLabel(`Spoor ${selectedEvidence.code}${letter}`);
+    setMatchSeed((prev) => prev + 1);
+    setShowMatchGeneratorModal(true);
+  };
+
+  const generatedMatchPreview = useMemo(() => {
+    const targets = activeCase.persons
+      .filter((p) => Object.prototype.hasOwnProperty.call(matchTargetMap, p.id))
+      .map((p) => ({
+        personId: p.id,
+        fingerprint: p.fingerprint,
+        targetPercent: matchTargetMap[p.id] ?? 0,
+      }));
+
+    const generated = generateMatchedFingerprintTrace(targets, matchSeed);
+    const allScores = activeCase.persons.map((person) => {
+      const actualPercent = compareFingerprints(
+        generated.matrix,
+        person.fingerprint
+      ).overlapScore;
+      const isSelected = Object.prototype.hasOwnProperty.call(
+        matchTargetMap,
+        person.id
+      );
+      const targetPercent = isSelected ? matchTargetMap[person.id] : null;
+      return {
+        person,
+        isSelected,
+        targetPercent,
+        actualPercent,
+      };
+    });
+
+    return {
+      ...generated,
+      targetsCount: targets.length,
+      allScores,
+    };
+  }, [activeCase.persons, matchTargetMap, matchSeed]);
+
+  const getPrimaryMatchedPersonId = (): string => {
+    let bestId = '';
+    let bestTarget = -1;
+    for (const p of activeCase.persons) {
+      if (Object.prototype.hasOwnProperty.call(matchTargetMap, p.id)) {
+        const val = matchTargetMap[p.id] ?? 0;
+        if (val > bestTarget) {
+          bestTarget = val;
+          bestId = p.id;
+        }
+      }
+    }
+    return bestId;
+  };
+
+  const applyGeneratedMatchAsNewStamp = () => {
+    if (!selectedEvidence || generatedMatchPreview.targetsCount === 0) return;
+    const stampIdx = selectedEvidence.stamps.length + 1;
+    const letter = String.fromCharCode(64 + stampIdx);
+    const cleanLabel =
+      matchStampLabel.trim() || `Spoor ${selectedEvidence.code}${letter}`;
+    const newStamp: EvidenceStamp = {
+      id: `stamp-${Date.now().toString(36)}`,
+      label: cleanLabel,
+      personId: getPrimaryMatchedPersonId(),
+      x: 35 + ((stampIdx * 13) % 35),
+      y: 35 + ((stampIdx * 11) % 35),
+      rotation: -12 + ((stampIdx * 9) % 24),
+      smudgeLevel: 0,
+      matrix: cloneMatrix(generatedMatchPreview.matrix),
+    };
+
+    updateEvidence(selectedEvidence.id, {
+      stamps: [...selectedEvidence.stamps, newStamp],
+    });
+    setSelectedStampId(newStamp.id);
+    setShowMatchGeneratorModal(false);
+  };
+
+  const replaceSelectedStampWithMatch = () => {
+    if (
+      !selectedEvidence ||
+      !selectedStamp ||
+      generatedMatchPreview.targetsCount === 0
+    ) {
+      return;
+    }
+    updateStamp(selectedStamp.id, {
+      personId: getPrimaryMatchedPersonId(),
+      matrix: cloneMatrix(generatedMatchPreview.matrix),
+      smudgeLevel: 0,
+    });
+    setShowMatchGeneratorModal(false);
+  };
+
   const handleImageUpload = (
     e: React.ChangeEvent<HTMLInputElement>,
     onDataUrl: (url: string) => void
@@ -646,10 +821,22 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
           <button
             type="button"
             onClick={onCreateCase}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            disabled={isSaving}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Nieuw dossier</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDuplicateCase(activeCase)}
+            disabled={isSaving}
+            title="Kopieer de volledige zaak (kaart, personen, bewijsstukken en instellingen) als nieuw dossier"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Zaak kopiëren</span>
           </button>
 
           <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -664,10 +851,26 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
               {saveMessage}
             </span>
           )}
-          {isDirty && !saveMessage && (
+          {isAdmin && isDirty && !saveMessage && (
             <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
               Wordt elke 5s automatisch opgeslagen
             </span>
+          )}
+          {!isAdmin && isDirty && !saveMessage && (
+            <span className="text-xs font-medium text-sky-600 dark:text-sky-400">
+              Lokale bewerking — dien in ter goedkeuring
+            </span>
+          )}
+
+          {isAdmin && pendingProposals.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChangeTab('dossier')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>{pendingProposals.length} voorstel(len) keuren</span>
+            </button>
           )}
 
           <button
@@ -679,21 +882,68 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
             <span>Papieren Dossier</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onSaveCase()}
-            disabled={isSaving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{isSaving ? 'Opslaan...' : 'Dossier opslaan'}</span>
-          </button>
+          {isAdmin ? (
+            <button
+              type="button"
+              onClick={() => onSaveCase()}
+              disabled={isSaving}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{isSaving ? 'Opslaan...' : 'Dossier opslaan'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => {
+                setProposalSubmitError(null);
+                setProposalSummaryInput('');
+                setShowSubmitProposalModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{isSaving ? 'Indienen...' : 'Voorstel indienen bij beheerder'}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* TAB 1: DOSSIER SETTINGS */}
       {activeTab === 'dossier' && (
         <div className="space-y-4">
+          {!isAdmin && (
+            <div className="p-4 rounded-xl border border-sky-500/40 bg-sky-500/10 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-900 dark:text-sky-200">
+              <div className="flex items-start gap-2.5">
+                <UserCog className="w-4 h-4 text-sky-500 mt-0.5 shrink-0" />
+                <div>
+                  <div className="font-bold">
+                    Co-maker modus (wijzigingen vereisen goedkeuring)
+                  </div>
+                  <p className="mt-0.5 text-sky-800 dark:text-sky-300">
+                    Je kunt in alle tabbladen de zaak, kaart, personen en bewijsstukken aanpassen.
+                    Klik daarna rechtsboven op{' '}
+                    <strong>Voorstel indienen bij beheerder</strong> zodat{' '}
+                    <strong>teisco181@gmail.com</strong> jouw wijzigingen kan goedkeuren.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setProposalSubmitError(null);
+                  setProposalSummaryInput('');
+                  setShowSubmitProposalModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Voorstel indienen</span>
+              </button>
+            </div>
+          )}
+
           <div
             aria-label="Dossieroverzicht"
             className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D]"
@@ -796,7 +1046,9 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
                     status: activeCase.status === 'published' ? 'draft' : 'published',
                   };
                   onUpdateDraft(nextCase);
-                  await onSaveCase(nextCase);
+                  if (isAdmin) {
+                    await onSaveCase(nextCase);
+                  }
                 }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
                   activeCase.status === 'published'
@@ -1014,128 +1266,134 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
                         >
                           Inladen in dit dossier
                         </button>
-                        <button
-                          type="button"
-                          disabled={communityBusy}
-                          onClick={async () => {
-                            setCommunityBusy(true);
-                            try {
-                              await onCreateCaseFromCommunity(selectedCommunity);
-                            } finally {
-                              setCommunityBusy(false);
-                            }
-                          }}
-                          className="px-2.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
-                        >
-                          Nieuw dossier maken
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-800">
-                        <button
-                          type="button"
-                          disabled={communityBusy}
-                          onClick={async () => {
-                            setCommunityBusy(true);
-                            try {
-                              await onUpdateCommunity(selectedCommunity.id);
-                              setCommunityMessage(
-                                `Community "${selectedCommunity.name}" bijgewerkt.`
-                              );
-                              setTimeout(() => setCommunityMessage(null), 3000);
-                            } finally {
-                              setCommunityBusy(false);
-                            }
-                          }}
-                          className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-50"
-                        >
-                          Huidige kaart + personen opslaan in &quot;{selectedCommunity.name}&quot;
-                        </button>
-
-                        {!confirmDeleteCommunity ? (
+                        {isAdmin && (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteCommunity(true)}
-                            className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline"
+                            disabled={communityBusy}
+                            onClick={async () => {
+                              setCommunityBusy(true);
+                              try {
+                                await onCreateCaseFromCommunity(selectedCommunity);
+                              } finally {
+                                setCommunityBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
                           >
-                            Verwijder
+                            Nieuw dossier maken
                           </button>
-                        ) : (
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={communityBusy}
-                              onClick={async () => {
-                                setCommunityBusy(true);
-                                try {
-                                  await onDeleteCommunity(selectedCommunity.id);
-                                  setConfirmDeleteCommunity(false);
-                                } finally {
-                                  setCommunityBusy(false);
-                                }
-                              }}
-                              className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline"
-                            >
-                              Bevestig verwijderen
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteCommunity(false)}
-                              className="text-[11px] text-slate-500 hover:underline"
-                            >
-                              Annuleer
-                            </button>
-                          </div>
                         )}
                       </div>
+
+                      {isAdmin && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+                          <button
+                            type="button"
+                            disabled={communityBusy}
+                            onClick={async () => {
+                              setCommunityBusy(true);
+                              try {
+                                await onUpdateCommunity(selectedCommunity.id);
+                                setCommunityMessage(
+                                  `Community "${selectedCommunity.name}" bijgewerkt.`
+                                );
+                                setTimeout(() => setCommunityMessage(null), 3000);
+                              } finally {
+                                setCommunityBusy(false);
+                              }
+                            }}
+                            className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-50"
+                          >
+                            Huidige kaart + personen opslaan in &quot;{selectedCommunity.name}&quot;
+                          </button>
+
+                          {!confirmDeleteCommunity ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteCommunity(true)}
+                              className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline"
+                            >
+                              Verwijder
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={communityBusy}
+                                onClick={async () => {
+                                  setCommunityBusy(true);
+                                  try {
+                                    await onDeleteCommunity(selectedCommunity.id);
+                                    setConfirmDeleteCommunity(false);
+                                  } finally {
+                                    setCommunityBusy(false);
+                                  }
+                                }}
+                                className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+                              >
+                                Bevestig verwijderen
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCommunity(false)}
+                                className="text-[11px] text-slate-500 hover:underline"
+                              >
+                                Annuleer
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
               )}
 
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const clean = newCommunityName.trim();
-                  if (!clean) return;
-                  setCommunityBusy(true);
-                  try {
-                    await onSaveNewCommunity(clean, newCommunityDesc.trim());
-                    setNewCommunityName('');
-                    setNewCommunityDesc('');
-                    setCommunityMessage(`Community "${clean}" opgeslagen in Firestore.`);
-                    setTimeout(() => setCommunityMessage(null), 3500);
-                  } finally {
-                    setCommunityBusy(false);
-                  }
-                }}
-                className="space-y-2"
-              >
-                <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                  Nieuwe community opslaan vanuit dit dossier
-                </div>
-                <input
-                  type="text"
-                  value={newCommunityName}
-                  onChange={(e) => setNewCommunityName(e.target.value)}
-                  placeholder="Naam, bijv. Kraaiendonk Seizoen 2"
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
-                />
-                <input
-                  type="text"
-                  value={newCommunityDesc}
-                  onChange={(e) => setNewCommunityDesc(e.target.value)}
-                  placeholder="Korte omschrijving (optioneel)"
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
-                />
-                <button
-                  type="submit"
-                  disabled={communityBusy || !newCommunityName.trim()}
-                  className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 disabled:opacity-50"
+              {isAdmin && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const clean = newCommunityName.trim();
+                    if (!clean) return;
+                    setCommunityBusy(true);
+                    try {
+                      await onSaveNewCommunity(clean, newCommunityDesc.trim());
+                      setNewCommunityName('');
+                      setNewCommunityDesc('');
+                      setCommunityMessage(`Community "${clean}" opgeslagen in Firestore.`);
+                      setTimeout(() => setCommunityMessage(null), 3500);
+                    } finally {
+                      setCommunityBusy(false);
+                    }
+                  }}
+                  className="space-y-2"
                 >
-                  {communityBusy ? 'Opslaan...' : 'Kaart + personen opslaan als Community'}
-                </button>
-              </form>
+                  <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Nieuwe community opslaan vanuit dit dossier
+                  </div>
+                  <input
+                    type="text"
+                    value={newCommunityName}
+                    onChange={(e) => setNewCommunityName(e.target.value)}
+                    placeholder="Naam, bijv. Kraaiendonk Seizoen 2"
+                    className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
+                  />
+                  <input
+                    type="text"
+                    value={newCommunityDesc}
+                    onChange={(e) => setNewCommunityDesc(e.target.value)}
+                    placeholder="Korte omschrijving (optioneel)"
+                    className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={communityBusy || !newCommunityName.trim()}
+                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 disabled:opacity-50"
+                  >
+                    {communityBusy ? 'Opslaan...' : 'Kaart + personen opslaan als Community'}
+                  </button>
+                </form>
+              )}
 
               {communityMessage && (
                 <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
@@ -1144,7 +1402,7 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
               )}
             </div>
 
-            {(onExportBackup || onImportBackup) && (
+            {isAdmin && (onExportBackup || onImportBackup) && (
               <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D] space-y-3">
                 <div className="flex items-start gap-2">
                   <Database className="w-4 h-4 text-sky-500 mt-0.5 shrink-0" />
@@ -1289,7 +1547,7 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
               </div>
             </div>
 
-            {cases.length > 1 && (
+            {isAdmin && cases.length > 1 && (
               <div className="p-5 rounded-xl border border-rose-500/30 bg-white dark:bg-[#0F151D] space-y-3">
                 <h3 className="text-xs font-semibold text-rose-600 dark:text-rose-400">
                   Dossier verwijderen
@@ -1328,6 +1586,353 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
             )}
           </aside>
         </div>
+
+          {/* ADMIN: Pending Approvals + Role Management */}
+          {isAdmin ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Approval Queue */}
+              <div className="lg:col-span-7 p-6 rounded-xl border border-amber-500/30 bg-white dark:bg-[#0F151D] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-amber-500" />
+                      <span>
+                        Goedkeuringswachtrij ({pendingProposals.length} in afwachting)
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Voorstellen van co-makers (zoals een ChatGPT-account) komen pas live nadat jij
+                      ze goedkeurt.
+                    </p>
+                  </div>
+                </div>
+
+                {caseProposals.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
+                    Er zijn nog geen wijzigingsvoorstellen ingediend door co-makers.
+                  </div>
+                ) : (
+                  <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+                    {caseProposals.map((proposal) => {
+                      const isPending = proposal.status === 'pending';
+                      const noteVal = proposalNotes[proposal.id] ?? '';
+                      const isBusy = proposalBusyId === proposal.id;
+                      return (
+                        <div
+                          key={proposal.id}
+                          className={`p-4 rounded-xl border space-y-3 ${
+                            isPending
+                              ? 'border-amber-500/50 bg-amber-500/5'
+                              : proposal.status === 'approved'
+                                ? 'border-emerald-500/30 bg-emerald-500/5'
+                                : 'border-rose-500/30 bg-rose-500/5'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                                  {proposal.submittedByName}
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-500">
+                                  · {proposal.targetCode} — {proposal.targetTitle}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-700 dark:text-slate-300 mt-1">
+                                {proposal.summary}
+                              </p>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
+                                Voorstel bevat: {proposal.proposedCase.locations.length} locaties ·{' '}
+                                {proposal.proposedCase.persons.length} personen ·{' '}
+                                {proposal.proposedCase.evidence.length} bewijsstukken · Status:{' '}
+                                {proposal.proposedCase.status === 'published'
+                                  ? 'Gepubliceerd'
+                                  : 'Concept'}
+                              </div>
+                            </div>
+
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded border shrink-0 ${
+                                isPending
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : proposal.status === 'approved'
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              }`}
+                            >
+                              {isPending ? (
+                                <>
+                                  <Clock className="w-3 h-3" />
+                                  <span>Wacht op goedkeuring</span>
+                                </>
+                              ) : proposal.status === 'approved' ? (
+                                <>
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>Goedgekeurd</span>
+                                </>
+                              ) : (
+                                <>
+                                  <XCircle className="w-3 h-3" />
+                                  <span>Afgewezen</span>
+                                </>
+                              )}
+                            </span>
+                          </div>
+
+                          {!isPending && proposal.reviewNote && (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-400 italic">
+                              Jouw opmerking: &ldquo;{proposal.reviewNote}&rdquo;
+                            </div>
+                          )}
+
+                          {isPending ? (
+                            <div className="space-y-2 pt-1">
+                              <input
+                                type="text"
+                                value={noteVal}
+                                onChange={(e) =>
+                                  setProposalNotes((prev) => ({
+                                    ...prev,
+                                    [proposal.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Optionele toelichting bij goedkeuring/afwijzing..."
+                                className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090D12]"
+                              />
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => onPreviewProposal(proposal)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F151D] hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>Bekijken in Studio</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isSaving}
+                                  onClick={async () => {
+                                    setProposalBusyId(proposal.id);
+                                    try {
+                                      await onApproveProposal(proposal, noteVal);
+                                    } finally {
+                                      setProposalBusyId(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>
+                                    {isBusy ? 'Verwerken...' : 'Goedkeuren & Doorvoeren'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isSaving}
+                                  onClick={async () => {
+                                    setProposalBusyId(proposal.id);
+                                    try {
+                                      await onRejectProposal(proposal, noteVal);
+                                    } finally {
+                                      setProposalBusyId(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                  <span>Afwijzen</span>
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={async () => {
+                                  setProposalBusyId(proposal.id);
+                                  try {
+                                    await onDeleteProposal(proposal.id);
+                                  } finally {
+                                    setProposalBusyId(null);
+                                  }
+                                }}
+                                className="text-[11px] text-slate-400 hover:text-rose-500"
+                              >
+                                Melding verwijderen
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* User Role Manager */}
+              <div className="lg:col-span-5 p-6 rounded-xl border border-sky-500/30 bg-white dark:bg-[#0F151D] space-y-4">
+                <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <UserCog className="w-4 h-4 text-sky-500" />
+                    <span>Gebruikers &amp; Rollen Beheren</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Geef een account (zoals een ChatGPT-account) de rol{' '}
+                    <strong>Co-maker (met goedkeuring)</strong> zodat die zaken mag voorbereiden
+                    terwijl alleen jij (teisco181@gmail.com) goedkeurt.
+                  </p>
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Zoek accountnaam (bijv. chatgpt)..."
+                    className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
+                  />
+                </div>
+
+                {roleMessage && (
+                  <div className="p-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-300">
+                    {roleMessage}
+                  </div>
+                )}
+
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {filteredUserAccounts.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      Geen accounts gevonden.
+                    </div>
+                  ) : (
+                    filteredUserAccounts.map((acc) => {
+                      const isSelf = acc.uid === currentUser.id;
+                      const busy = roleBusyUid === acc.uid;
+                      return (
+                        <div
+                          key={acc.uid}
+                          className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D12]"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              {acc.displayName}
+                              {isSelf && (
+                                <span className="ml-1.5 text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                                  (jij)
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 truncate">
+                              ID: {acc.uid.slice(0, 12)}…
+                            </div>
+                          </div>
+
+                          <select
+                            aria-label={`Rol voor ${acc.displayName}`}
+                            value={acc.role}
+                            disabled={isSelf || busy}
+                            onChange={async (e) => {
+                              const nextRole = e.target.value as UserRole;
+                              setRoleBusyUid(acc.uid);
+                              setRoleMessage(null);
+                              try {
+                                await onChangeUserRole(acc.uid, nextRole);
+                                const roleLabel =
+                                  nextRole === 'admin'
+                                    ? 'Beheerder'
+                                    : nextRole === 'editor'
+                                      ? 'Co-maker (met goedkeuring)'
+                                      : 'Speler';
+                                setRoleMessage(
+                                  `Rol van ${acc.displayName} aangepast naar ${roleLabel}.`
+                                );
+                                setTimeout(() => setRoleMessage(null), 4000);
+                              } catch (err) {
+                                setRoleMessage(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Rol wijzigen mislukt.'
+                                );
+                              } finally {
+                                setRoleBusyUid(null);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F151D] disabled:opacity-60"
+                          >
+                            <option value="player">Speler</option>
+                            <option value="editor">Co-maker (met goedkeuring)</option>
+                            <option value="admin">Beheerder</option>
+                          </select>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* EDITOR: Own Submitted Proposals Status */
+            <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D] space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Send className="w-4 h-4 text-sky-500" />
+                  <span>Mijn ingediende wijzigingsvoorstellen ({myProposals.length})</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Zodra beheerder teisco181@gmail.com jouw voorstel goedkeurt, worden de aanpassingen
+                  direct zichtbaar in de echte zaak.
+                </p>
+              </div>
+
+              {myProposals.length === 0 ? (
+                <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
+                  Je hebt nog geen voorstellen ingediend. Pas iets aan in de Studio en klik op{' '}
+                  <strong>Voorstel indienen bij beheerder</strong>.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {myProposals.map((prop) => (
+                    <div
+                      key={prop.id}
+                      className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D12] space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono font-semibold text-slate-900 dark:text-white truncate">
+                          {prop.targetCode} — {prop.targetTitle}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                            prop.status === 'pending'
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                              : prop.status === 'approved'
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {prop.status === 'pending'
+                            ? 'In afwachting'
+                            : prop.status === 'approved'
+                              ? 'Goedgekeurd'
+                              : 'Afgewezen'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300">
+                        {prop.summary}
+                      </p>
+                      {prop.reviewNote && (
+                        <p className="text-[11px] text-slate-500 italic">
+                          Reactie beheerder: &ldquo;{prop.reviewNote}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1343,10 +1948,10 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
             onChangeTab('personen');
           }}
           mapTemplates={mapTemplates}
-          onSaveNewMapTemplate={onSaveNewMapTemplate}
-          onUpdateMapTemplate={onUpdateMapTemplate}
+          onSaveNewMapTemplate={isAdmin ? onSaveNewMapTemplate : undefined}
+          onUpdateMapTemplate={isAdmin ? onUpdateMapTemplate : undefined}
           onApplyMapTemplate={onApplyMapTemplate}
-          onDeleteMapTemplate={onDeleteMapTemplate}
+          onDeleteMapTemplate={isAdmin ? onDeleteMapTemplate : undefined}
         />
       )}
 
@@ -2446,14 +3051,25 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
 
                 {/* Fingerprint Stamping on Evidence Surface */}
                 <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D] space-y-5">
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Vingerafdrukken op dit bewijsstuk plaatsen
-                    </h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Stempel de vingerafdruk van een persoon (of een vervaagd gedeeltelijk spoor)
-                      direct op het bewijsmateriaal.
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Vingerafdrukken op dit bewijsstuk plaatsen
+                      </h4>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Stempel een vervaagde afdruk van één persoon of laat een afdruk genereren
+                        met een exact gekozen overeenkomstpercentage per persoon.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={activeCase.persons.length === 0}
+                      onClick={openMatchGeneratorModal}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white transition-colors shrink-0"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>Overeenkomende afdruk genereren</span>
+                    </button>
                   </div>
 
                   {/* Add Stamp Bar */}
@@ -2929,6 +3545,374 @@ export const MakerStudio: React.FC<MakerStudioProps> = ({
                   </span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {showMatchGeneratorModal && selectedEvidence && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-5xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D] p-6 space-y-5 shadow-2xl my-auto">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Fingerprint className="w-4 h-4 text-sky-500" />
+                  <span>
+                    Overeenkomende vingerafdruk genereren voor {selectedEvidence.code}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Selecteer één of meer personen en stel per persoon in hoeveel procent de afdruk
+                  op dit voorwerp moet overeenkomen. De generator berekent direct een passend spoor.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMatchGeneratorModal(false)}
+                aria-label="Sluit afdrukgenerator"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* Left: Target person selection + desired % */}
+              <div className="lg:col-span-7 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Spoornaam op dit voorwerp
+                  </label>
+                  <input
+                    type="text"
+                    value={matchStampLabel}
+                    onChange={(e) => setMatchStampLabel(e.target.value)}
+                    placeholder={`Spoor ${selectedEvidence.code}A`}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Personen &amp; gewenste overeenkomst (%)
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {generatedMatchPreview.targetsCount} geselecteerd
+                    </span>
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto pr-1 space-y-2">
+                    {activeCase.persons.map((person) => {
+                      const isSelected = Object.prototype.hasOwnProperty.call(
+                        matchTargetMap,
+                        person.id
+                      );
+                      const targetPct = matchTargetMap[person.id] ?? 80;
+
+                      return (
+                        <div
+                          key={person.id}
+                          className={`p-3 rounded-lg border transition-colors ${
+                            isSelected
+                              ? 'border-sky-500/50 bg-sky-500/5'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090D12]'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="inline-flex items-center gap-2.5 cursor-pointer min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setMatchTargetMap((prev) => {
+                                    const next = { ...prev };
+                                    if (checked) {
+                                      next[person.id] = prev[person.id] ?? 80;
+                                    } else {
+                                      delete next[person.id];
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="rounded border-slate-400 text-sky-600 focus:ring-sky-500"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                  {person.name}
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500">
+                                  {person.fingerprintCode} · {person.fingerprintPattern}
+                                </div>
+                              </div>
+                            </label>
+
+                            {isSelected && (
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  value={targetPct}
+                                  onChange={(e) => {
+                                    const raw = Number(e.target.value);
+                                    const clamped = Number.isFinite(raw)
+                                      ? Math.max(0, Math.min(100, Math.round(raw)))
+                                      : 0;
+                                    setMatchTargetMap((prev) => ({
+                                      ...prev,
+                                      [person.id]: clamped,
+                                    }));
+                                  }}
+                                  aria-label={`Gewenste overeenkomst voor ${person.name}`}
+                                  className="w-16 px-2 py-1 text-xs font-mono text-right rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F151D]"
+                                />
+                                <span className="text-xs font-mono text-slate-500">%</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {isSelected && (
+                            <div className="mt-2.5 space-y-1.5">
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                value={targetPct}
+                                onChange={(e) =>
+                                  setMatchTargetMap((prev) => ({
+                                    ...prev,
+                                    [person.id]: Number(e.target.value),
+                                  }))
+                                }
+                                className="w-full accent-sky-600"
+                              />
+                              <div className="flex flex-wrap gap-1.5">
+                                {[25, 50, 75, 85, 95, 100].map((preset) => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() =>
+                                      setMatchTargetMap((prev) => ({
+                                        ...prev,
+                                        [person.id]: preset,
+                                      }))
+                                    }
+                                    className={`px-2 py-0.5 text-[10px] font-mono rounded border transition-colors ${
+                                      targetPct === preset
+                                        ? 'border-sky-500 bg-sky-500/20 text-sky-700 dark:text-sky-300'
+                                        : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:bg-slate-200/50 dark:hover:bg-slate-800'
+                                    }`}
+                                  >
+                                    {preset}%
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right: Live Preview & Exact Comparison Verification */}
+              <div className="lg:col-span-5 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D12] space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Voorbeeld gegenereerd spoor
+                  </span>
+                  <button
+                    type="button"
+                    disabled={generatedMatchPreview.targetsCount === 0}
+                    onClick={() => setMatchSeed((s) => s + 1)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F151D] hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Nieuwe variatie</span>
+                  </button>
+                </div>
+
+                <div className="flex justify-center py-2">
+                  <FingerprintGrid
+                    matrix={generatedMatchPreview.matrix}
+                    cellSize={10}
+                  />
+                </div>
+
+                {generatedMatchPreview.targetsCount === 0 ? (
+                  <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500">
+                    Vink links minstens één persoon aan om een spoor te genereren.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {generatedMatchPreview.maxDeviation > 4 && (
+                      <div className="p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                        De gekozen vingerafdrukken hebben onderling weinig overlap om alle
+                        doelpercentages tegelijk precies te halen; het best mogelijke gemiddelde
+                        is berekend.
+                      </div>
+                    )}
+
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Resultaat in labvergelijker
+                    </div>
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                      {generatedMatchPreview.allScores.map(
+                        ({ person, isSelected, targetPercent, actualPercent }) => {
+                          const diff =
+                            targetPercent !== null
+                              ? Math.abs(actualPercent - targetPercent)
+                              : 0;
+                          return (
+                            <div
+                              key={person.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border text-xs ${
+                                isSelected
+                                  ? 'border-sky-500/40 bg-white dark:bg-[#0F151D]'
+                                  : 'border-slate-200/70 dark:border-slate-800/80 bg-transparent opacity-80'
+                              }`}
+                            >
+                              <span className="truncate text-slate-700 dark:text-slate-300">
+                                {person.name}
+                              </span>
+                              <div className="flex items-center gap-2 font-mono shrink-0">
+                                {isSelected && targetPercent !== null && (
+                                  <span className="text-[10px] text-slate-400">
+                                    doel {targetPercent}%
+                                  </span>
+                                )}
+                                <span
+                                  className={`font-bold ${
+                                    isSelected
+                                      ? diff <= 3
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-amber-600 dark:text-amber-400'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {actualPercent}%
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowMatchGeneratorModal(false)}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Annuleren
+              </button>
+              {selectedStamp && (
+                <button
+                  type="button"
+                  disabled={generatedMatchPreview.targetsCount === 0}
+                  onClick={replaceSelectedStampWithMatch}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-sky-500/50 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                >
+                  Vervang spoor ({selectedStamp.label})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={generatedMatchPreview.targetsCount === 0}
+                onClick={applyGeneratedMatchAsNewStamp}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white transition-colors"
+              >
+                <Stamp className="w-3.5 h-3.5" />
+                <span>Afdruk genereren &amp; op voorwerp plaatsen</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSubmitProposalModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F151D] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Send className="w-4 h-4 text-sky-500" />
+                  <span>Wijzigingsvoorstel indienen</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Jouw wijzigingen aan <strong>{activeCase.code} — {activeCase.title}</strong> worden
+                  klaargezet voor beheerder teisco181@gmail.com.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSubmitProposalModal(false)}
+                aria-label="Sluit voorstelvenster"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label
+                htmlFor="proposal-summary-input"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+              >
+                Korte omschrijving van wat je hebt aangepast
+              </label>
+              <textarea
+                id="proposal-summary-input"
+                rows={3}
+                value={proposalSummaryInput}
+                onChange={(e) => setProposalSummaryInput(e.target.value)}
+                placeholder="Bijv.: 3 verdachten toegevoegd en vingerafdrukspoor op kluisje ingesteld."
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D12]"
+              />
+            </div>
+
+            {proposalSubmitError && (
+              <div className="p-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300">
+                {proposalSubmitError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowSubmitProposalModal(false)}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Annuleren
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={async () => {
+                  setProposalSubmitError(null);
+                  try {
+                    await onSubmitProposal(proposalSummaryInput);
+                    setShowSubmitProposalModal(false);
+                  } catch (err) {
+                    setProposalSubmitError(
+                      err instanceof Error
+                        ? err.message
+                        : 'Indienen van voorstel mislukt.'
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{isSaving ? 'Versturen...' : 'Indienen ter goedkeuring'}</span>
+              </button>
             </div>
           </div>
         </div>

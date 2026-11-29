@@ -8,7 +8,9 @@ import { PlayerPortal, type PlayerTab } from './components/PlayerPortal.tsx';
 import { PrintableDossierModal } from './components/PrintableDossierModal.tsx';
 import { auth } from './firebase.ts';
 import {
+  approveCaseProposalInFirestore,
   deleteCaseFromFirestore,
+  deleteCaseProposalFromFirestore,
   deleteCommunityFromFirestore,
   deleteMapTemplateFromFirestore,
   ensureStarterSeedData,
@@ -19,27 +21,35 @@ import {
   linkPasswordToCurrentAccount,
   migrateLegacyStaticDbToFirestore,
   redeemCaseCodeInFirestore,
+  rejectCaseProposalInFirestore,
   saveCaseToFirestore,
   saveCommunityToFirestore,
   saveMapTemplateToFirestore,
   savePlayerNoteToFirestore,
   sendVerificationForCurrentUser,
   signOutAccount,
+  submitCaseProposalToFirestore,
+  subscribeCaseProposals,
   subscribeCases,
   subscribeCommunities,
   subscribeMapTemplates,
+  subscribeUsers,
+  updateUserRoleInFirestore,
   type BackupBundle,
 } from './firebaseStore.ts';
 import {
   MAP_COLS,
   MAP_ROWS,
   type AuthUser,
+  type CaseEditProposal,
   type CaseFile,
   type CommunityTemplate,
   type MapTemplate,
   type Person,
   type PlayerNote,
   type TerrainType,
+  type UserAccountSummary,
+  type UserRole,
 } from './types.ts';
 
 const EMPTY_NOTE = (caseId: string, userId: string): PlayerNote => ({
@@ -62,8 +72,19 @@ function clonePersons(persons: Person[], resetSecrets = false): Person[] {
 }
 
 function generateNextCaseCode(existingCases: CaseFile[]): string {
-  const num = existingCases.length + 48;
-  return `ZAAK-${String(num).padStart(3, '0')}`;
+  const used = new Set(
+    existingCases.flatMap((c) => [
+      (c.code || '').trim().toUpperCase(),
+      (c.joinCode || '').trim().toUpperCase(),
+    ])
+  );
+  let num = existingCases.length + 48;
+  let candidate = `ZAAK-${String(num).padStart(3, '0')}`;
+  while (used.has(candidate)) {
+    num += 1;
+    candidate = `ZAAK-${String(num).padStart(3, '0')}`;
+  }
+  return candidate;
 }
 
 function readStoredSetting(key: string): string | null {
@@ -138,6 +159,8 @@ export default function App() {
   const [cases, setCases] = useState<CaseFile[]>([]);
   const [mapTemplates, setMapTemplates] = useState<MapTemplate[]>([]);
   const [communities, setCommunities] = useState<CommunityTemplate[]>([]);
+  const [userAccounts, setUserAccounts] = useState<UserAccountSummary[]>([]);
+  const [caseProposals, setCaseProposals] = useState<CaseEditProposal[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<string>(
     () => readStoredSetting('teiscomysterics_active_case') ?? ''
   );
@@ -211,6 +234,8 @@ export default function App() {
         setCases([]);
         setMapTemplates([]);
         setCommunities([]);
+        setUserAccounts([]);
+        setCaseProposals([]);
         setActiveCaseId('');
         setDraftCase(null);
         setNote(null);
@@ -241,7 +266,7 @@ export default function App() {
             ? prev
             : profile
         );
-        if (profile.role === 'admin') {
+        if (profile.role === 'admin' || profile.role === 'editor') {
           const savedView = readStoredSetting('teiscomysterics_view_mode');
           setViewMode(savedView === 'player' ? 'player' : 'maker');
         } else {
@@ -282,6 +307,8 @@ export default function App() {
     let unsubCases: (() => void) | null = null;
     let unsubMaps: (() => void) | null = null;
     let unsubCommunities: (() => void) | null = null;
+    let unsubUsers: (() => void) | null = null;
+    let unsubProposals: (() => void) | null = null;
 
     setLoadingData(true);
     setLoadError(null);
@@ -345,7 +372,7 @@ export default function App() {
       }
     );
 
-    if (authUserRole === 'admin') {
+    if (authUserRole === 'admin' || authUserRole === 'editor') {
       unsubMaps = subscribeMapTemplates(
         (maps) => {
           if (!cancelled) setMapTemplates(maps);
@@ -368,6 +395,30 @@ export default function App() {
         }
       );
 
+      unsubProposals = subscribeCaseProposals(
+        (props) => {
+          if (!cancelled) setCaseProposals(props);
+        },
+        (err) => {
+          if (!cancelled) {
+            setLoadError((prev) => prev ?? formatErrorMessage(err, 'Kon voorstellen niet laden.'));
+          }
+        }
+      );
+    }
+
+    if (authUserRole === 'admin') {
+      unsubUsers = subscribeUsers(
+        (usersList) => {
+          if (!cancelled) setUserAccounts(usersList);
+        },
+        (err) => {
+          if (!cancelled) {
+            setLoadError((prev) => prev ?? formatErrorMessage(err, 'Kon gebruikers niet laden.'));
+          }
+        }
+      );
+
       void ensureStarterSeedData(authUserId).catch((err) => {
         if (!cancelled) {
           setLoadError((prev) =>
@@ -386,6 +437,8 @@ export default function App() {
       unsubCases?.();
       unsubMaps?.();
       unsubCommunities?.();
+      unsubUsers?.();
+      unsubProposals?.();
     };
   }, [authReady, authUserId, authUserRole, reloadNonce]);
 
@@ -524,7 +577,7 @@ export default function App() {
         title: `Nieuw Mysterie ${cases.length + 1}`,
         townName: firstCommunity?.townName ?? firstMap?.townName ?? 'Nieuw Dorp',
         subtitle: 'Onopgeloste zaak',
-        status: 'published',
+        status: authUser.role === 'admin' ? 'published' : 'draft',
         briefing: 'Beschrijf hier de aanleiding en eerste melding voor de rechercheurs.',
         printedDossierGuide:
           'Gebruik de spoorcodes op uw papieren dossier in de Vingerafdruk Vergelijker.',
@@ -537,6 +590,20 @@ export default function App() {
         createdAt: now,
         updatedAt: now,
       };
+
+      if (authUser.role !== 'admin') {
+        draftVersionRef.current += 1;
+        setActiveCaseId(newCase.id);
+        activeCaseIdRef.current = newCase.id;
+        setDraftCase(newCase);
+        latestDraftRef.current = newCase;
+        setIsDirty(true);
+        isDirtyRef.current = true;
+        setMakerTab('dossier');
+        setSaveMessage('Nieuw concept in je werklijst — klik op Voorstel indienen om ter goedkeuring te sturen.');
+        setTimeout(() => setSaveMessage(null), 5000);
+        return;
+      }
 
       const saved = await saveCaseToFirestore(newCase, authUser.id, true);
       draftVersionRef.current += 1;
@@ -559,6 +626,171 @@ export default function App() {
     } finally {
       setIsSavingCase(false);
     }
+  };
+
+  const handleDuplicateCase = async (sourceCase: CaseFile) => {
+    if (!authUser) return;
+    setIsSavingCase(true);
+    try {
+      const code = generateNextCaseCode(cases);
+      const now = new Date().toISOString();
+      const baseTitle = sourceCase.title.trim() || 'Mysterie';
+      const copyTitle = `${baseTitle} (Kopie)`;
+
+      const copiedCase: CaseFile = {
+        ...sourceCase,
+        id: `case-${Date.now().toString(36)}`,
+        code,
+        joinCode: code,
+        title: copyTitle,
+        status: 'draft',
+        terrain: [...sourceCase.terrain],
+        locations: sourceCase.locations.map((loc) => ({
+          ...loc,
+          cells: loc.cells ? loc.cells.map((cell) => ({ ...cell })) : undefined,
+        })),
+        persons: clonePersons(sourceCase.persons, false),
+        evidence: sourceCase.evidence.map((ev) => ({
+          ...ev,
+          stamps: (ev.stamps ?? []).map((stamp) => ({
+            ...stamp,
+            matrix: Array.isArray(stamp.matrix) ? [...stamp.matrix] : [],
+          })),
+        })),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      if (authUser.role !== 'admin') {
+        draftVersionRef.current += 1;
+        setActiveCaseId(copiedCase.id);
+        activeCaseIdRef.current = copiedCase.id;
+        setDraftCase(copiedCase);
+        latestDraftRef.current = copiedCase;
+        setIsDirty(true);
+        isDirtyRef.current = true;
+        setMakerTab('dossier');
+        setSaveMessage(`Zaak lokaal gekopieerd (${copiedCase.code}) — dien in ter goedkeuring.`);
+        setTimeout(() => setSaveMessage(null), 4500);
+        return;
+      }
+
+      const saved = await saveCaseToFirestore(copiedCase, authUser.id, true);
+      draftVersionRef.current += 1;
+      setCases((prev) =>
+        prev.some((c) => c.id === saved.id) ? prev : [...prev, saved]
+      );
+      setActiveCaseId(saved.id);
+      activeCaseIdRef.current = saved.id;
+      setDraftCase(saved);
+      latestDraftRef.current = saved;
+      setIsDirty(false);
+      isDirtyRef.current = false;
+      setMakerTab('dossier');
+      setSaveMessage(`Gehele zaak gekopieerd als concept (${saved.code})`);
+      setTimeout(() => setSaveMessage(null), 4000);
+    } catch (err) {
+      setSaveMessage(
+        formatErrorMessage(err, 'Kopiëren van de zaak is mislukt.')
+      );
+    } finally {
+      setIsSavingCase(false);
+    }
+  };
+
+  // Role & Proposal handlers
+  const handleChangeUserRole = async (targetUid: string, nextRole: UserRole) => {
+    if (!authUser || authUser.role !== 'admin') return;
+    await updateUserRoleInFirestore(targetUid, nextRole);
+  };
+
+  const handleSubmitProposal = async (summary: string) => {
+    if (!authUser || !draftCase) return;
+    setIsSavingCase(true);
+    try {
+      await submitCaseProposalToFirestore(draftCase, authUser, summary);
+      setIsDirty(false);
+      isDirtyRef.current = false;
+      setSaveMessage('Wijzigingsvoorstel ingediend bij de beheerder voor goedkeuring.');
+      setTimeout(() => setSaveMessage(null), 5000);
+    } catch (err) {
+      setSaveMessage(
+        formatErrorMessage(err, 'Indienen van wijzigingsvoorstel is mislukt.')
+      );
+      throw err;
+    } finally {
+      setIsSavingCase(false);
+    }
+  };
+
+  const handleApproveProposal = async (
+    proposal: CaseEditProposal,
+    reviewNote = ''
+  ) => {
+    if (!authUser || authUser.role !== 'admin') return;
+    setIsSavingCase(true);
+    try {
+      const saved = await approveCaseProposalInFirestore(
+        proposal,
+        authUser.id,
+        reviewNote
+      );
+      setCases((prev) =>
+        prev.some((c) => c.id === saved.id)
+          ? prev.map((c) => (c.id === saved.id ? saved : c))
+          : [...prev, saved]
+      );
+      draftVersionRef.current += 1;
+      setActiveCaseId(saved.id);
+      activeCaseIdRef.current = saved.id;
+      setDraftCase(saved);
+      latestDraftRef.current = saved;
+      setIsDirty(false);
+      isDirtyRef.current = false;
+      setSaveMessage(`Voorstel van ${proposal.submittedByName} goedgekeurd en doorgevoerd.`);
+      setTimeout(() => setSaveMessage(null), 4500);
+    } catch (err) {
+      setSaveMessage(formatErrorMessage(err, 'Goedkeuren van voorstel is mislukt.'));
+      throw err;
+    } finally {
+      setIsSavingCase(false);
+    }
+  };
+
+  const handleRejectProposal = async (
+    proposal: CaseEditProposal,
+    reviewNote = ''
+  ) => {
+    if (!authUser || authUser.role !== 'admin') return;
+    setIsSavingCase(true);
+    try {
+      await rejectCaseProposalInFirestore(proposal, authUser.id, reviewNote);
+      setSaveMessage(`Voorstel van ${proposal.submittedByName} afgewezen.`);
+      setTimeout(() => setSaveMessage(null), 4000);
+    } catch (err) {
+      setSaveMessage(formatErrorMessage(err, 'Afwijzen van voorstel is mislukt.'));
+      throw err;
+    } finally {
+      setIsSavingCase(false);
+    }
+  };
+
+  const handleDeleteProposal = async (proposalId: string) => {
+    await deleteCaseProposalFromFirestore(proposalId);
+  };
+
+  const handlePreviewProposal = (proposal: CaseEditProposal) => {
+    draftVersionRef.current += 1;
+    setActiveCaseId(proposal.proposedCase.id);
+    activeCaseIdRef.current = proposal.proposedCase.id;
+    setDraftCase(proposal.proposedCase);
+    latestDraftRef.current = proposal.proposedCase;
+    setIsDirty(true);
+    isDirtyRef.current = true;
+    setSaveMessage(
+      `Voorstel van ${proposal.submittedByName} geladen ter controle (nog niet definitief opgeslagen).`
+    );
+    setTimeout(() => setSaveMessage(null), 5000);
   };
 
   const handleDeleteCase = async (caseId: string) => {
@@ -771,13 +1003,22 @@ export default function App() {
     if (!authUser) {
       throw new Error('Log eerst in om een dossiercode in te voeren.');
     }
-    const unlocked = await redeemCaseCodeInFirestore(authUser, code);
-    handleUnlockedCase(unlocked);
-    return unlocked;
+    try {
+      const unlocked = await redeemCaseCodeInFirestore(authUser, code);
+      handleUnlockedCase(unlocked);
+      return unlocked;
+    } catch (err) {
+      throw new Error(
+        formatErrorMessage(err, 'Code kon niet worden geverifieerd.')
+      );
+    }
   };
 
+  const canAccessMaker = authUser?.role === 'admin' || authUser?.role === 'editor';
+  const isMakerView = Boolean(canAccessMaker && viewMode === 'maker');
+
   const navItems = useMemo(() => {
-    if (authUser?.role === 'admin' && viewMode === 'maker') {
+    if (isMakerView) {
       return [
         { id: 'dossier', label: 'Dossier' },
         { id: 'kaart', label: 'Kaartbouwer' },
@@ -793,13 +1034,12 @@ export default function App() {
       { id: 'vergelijker', label: 'Vergelijker' },
       { id: 'aantekeningen', label: 'Aantekeningen' },
     ] as const;
-  }, [authUser, viewMode]);
+  }, [isMakerView]);
 
-  const activeNavId =
-    authUser?.role === 'admin' && viewMode === 'maker' ? makerTab : playerTab;
+  const activeNavId = isMakerView ? makerTab : playerTab;
 
   const handleNavClick = (id: string) => {
-    if (authUser?.role === 'admin' && viewMode === 'maker') {
+    if (isMakerView) {
       setMakerTab(id as MakerTab);
     } else {
       setPlayerTab(id as PlayerTab);
@@ -873,12 +1113,14 @@ export default function App() {
             <span>
               {authUser.role === 'admin'
                 ? 'Beheerder / Case Bouwer'
-                : 'Rechercheur / Speler'}
+                : authUser.role === 'editor'
+                  ? 'Co-maker (met goedkeuring)'
+                  : 'Rechercheur / Speler'}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {authUser.role === 'admin' && (
+            {canAccessMaker && (
               <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-[#0F151D] border border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
@@ -1063,8 +1305,17 @@ export default function App() {
               Nieuw dossier aanmaken
             </button>
           </div>
-        ) : authUser.role === 'admin' && viewMode === 'maker' ? (
+        ) : isMakerView ? (
           <MakerStudio
+            currentUser={authUser}
+            userAccounts={userAccounts}
+            onChangeUserRole={handleChangeUserRole}
+            caseProposals={caseProposals}
+            onSubmitProposal={handleSubmitProposal}
+            onApproveProposal={handleApproveProposal}
+            onRejectProposal={handleRejectProposal}
+            onDeleteProposal={handleDeleteProposal}
+            onPreviewProposal={handlePreviewProposal}
             activeTab={makerTab}
             onChangeTab={setMakerTab}
             cases={cases}
@@ -1073,9 +1324,10 @@ export default function App() {
             onUpdateDraft={handleUpdateDraft}
             onSaveCase={handleSaveCase}
             onCreateCase={handleCreateCase}
+            onDuplicateCase={handleDuplicateCase}
             onDeleteCase={handleDeleteCase}
             onOpenPrintDossier={async () => {
-              if (isDirty) {
+              if (authUser.role === 'admin' && isDirty) {
                 await handleSaveCase();
               }
               setShowPrintModal(true);

@@ -5,13 +5,22 @@ export const FP_LENGTH = FP_COLS * FP_ROWS;
 export const MAP_COLS = 24;
 export const MAP_ROWS = 14;
 
-export type UserRole = 'admin' | 'player';
+export type UserRole = 'admin' | 'editor' | 'player';
 
 export interface AuthUser {
   id: string;
   username: string;
   role: UserRole;
+  isPrimaryAdmin?: boolean;
   createdAt: string;
+}
+
+export interface UserAccountSummary {
+  uid: string;
+  displayName: string;
+  role: UserRole;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AuthStatus {
@@ -191,4 +200,20 @@ export interface CommunityTemplate {
   updatedAt: string;
 }
 
+export type ProposalStatus = 'pending' | 'approved' | 'rejected';
 
+export interface CaseEditProposal {
+  id: string;
+  caseId: string;
+  targetTitle: string;
+  targetCode: string;
+  submittedByUid: string;
+  submittedByName: string;
+  summary: string;
+  status: ProposalStatus;
+  proposedCase: CaseFile;
+  reviewNote: string;
+  reviewedByUid: string;
+  createdAt: string;
+  updatedAt: string;
+}

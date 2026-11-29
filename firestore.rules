@@ -27,12 +27,26 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isPrimaryAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'teisco181@gmail.com'
+      );
+    }
+
     function isAdmin() {
       return isSignedIn() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        isPrimaryAdmin()
+      );
+    }
+
+    function isEditor() {
+      return isSignedIn() && (
+        isAdmin() ||
         (
-          request.auth.token.email_verified == true &&
-          request.auth.token.email == 'teisco181@gmail.com'
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'editor'
         )
       );
     }
@@ -54,7 +68,7 @@ service cloud.firestore {
         && data.displayName.size() >= 1
         && data.displayName.size() <= 80
         && data.role is string
-        && (data.role == 'player' || data.role == 'admin')
+        && (data.role == 'player' || data.role == 'editor' || data.role == 'admin')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -185,6 +199,45 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCaseProposal(data, proposalId) {
+      return data.keys().hasAll([
+          'id', 'caseId', 'targetTitle', 'targetCode',
+          'submittedByUid', 'submittedByName', 'summary',
+          'status', 'proposedCase', 'reviewNote', 'reviewedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'caseId', 'targetTitle', 'targetCode',
+          'submittedByUid', 'submittedByName', 'summary',
+          'status', 'proposedCase', 'reviewNote', 'reviewedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == proposalId
+        && isValidId(data.caseId)
+        && isValidId(data.submittedByUid)
+        && data.submittedByName is string
+        && data.submittedByName.size() >= 1
+        && data.submittedByName.size() <= 80
+        && data.targetTitle is string
+        && data.targetTitle.size() >= 1
+        && data.targetTitle.size() <= 140
+        && data.targetCode is string
+        && data.targetCode.size() >= 1
+        && data.targetCode.size() <= 64
+        && data.summary is string
+        && data.summary.size() <= 1000
+        && data.status is string
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'rejected')
+        && data.proposedCase is map
+        && data.reviewNote is string
+        && data.reviewNote.size() <= 1000
+        && data.reviewedByUid is string
+        && data.reviewedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Admin markers
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -264,10 +317,10 @@ service cloud.firestore {
       }
     }
 
-    // Full cases (Admin / Maker only; contains isCulprit and creatorSecretNote)
+    // Full cases (Admin writes; Admin + Editor reads in MakerStudio)
     match /cases/{caseId} {
-      allow get: if isValidId(caseId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(caseId) && isEditor();
+      allow list: if isEditor();
       allow create: if isAdmin()
         && isValidId(caseId)
         && isValidCasePayload(incoming(), caseId)
@@ -333,10 +386,10 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(codeKey);
     }
 
-    // Reusable town maps (Admin only)
+    // Reusable town maps (Admin writes; Admin + Editor reads)
     match /mapTemplates/{mapId} {
-      allow get: if isValidId(mapId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(mapId) && isEditor();
+      allow list: if isEditor();
       allow create: if isAdmin()
         && isValidId(mapId)
         && isValidMapTemplate(incoming(), mapId)
@@ -355,10 +408,10 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(mapId);
     }
 
-    // Reusable communities: village map + locations + persons (Admin only)
+    // Reusable communities: village map + locations + persons (Admin writes; Admin + Editor reads)
     match /communities/{communityId} {
-      allow get: if isValidId(communityId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(communityId) && isEditor();
+      allow list: if isEditor();
       allow create: if isAdmin()
         && isValidId(communityId)
         && isValidCommunity(incoming(), communityId)
@@ -376,6 +429,43 @@ service cloud.firestore {
           'terrain', 'locations', 'persons', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(communityId);
+    }
+
+    // Pending case edit proposals submitted by editors for admin approval
+    match /caseProposals/{proposalId} {
+      allow get: if isValidId(proposalId) && isEditor();
+      allow list: if isEditor();
+      allow create: if isEditor()
+        && isValidId(proposalId)
+        && isValidCaseProposal(incoming(), proposalId)
+        && incoming().submittedByUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().reviewedByUid == ''
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(proposalId)
+        && isValidCaseProposal(incoming(), proposalId)
+        && incoming().id == existing().id
+        && incoming().caseId == existing().caseId
+        && incoming().submittedByUid == existing().submittedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isEditor()
+            && existing().submittedByUid == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status == 'pending'
+            && incoming().reviewedByUid == existing().reviewedByUid
+            && incoming().reviewNote == existing().reviewNote
+          )
+        );
+      allow delete: if isValidId(proposalId) && (
+        isAdmin() ||
+        (isEditor() && existing().submittedByUid == request.auth.uid && existing().status == 'pending')
+      );
     }
   }
 }

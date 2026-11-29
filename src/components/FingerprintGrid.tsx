@@ -110,30 +110,34 @@ export const FingerprintGrid: React.FC<FingerprintGridProps> = ({
             gridTemplateRows: `repeat(${FP_ROWS}, ${cellSize}px)`,
           }}
         >
-          {Array.from({ length: FP_COLS * FP_ROWS }).map((_, idx) => (
-            <button
-              key={idx}
-              type="button"
-              disabled={!editable}
-              aria-label={`Cel ${COL_LABELS[idx % FP_COLS]}${Math.floor(idx / FP_COLS) + 1}`}
-              onMouseDown={() => {
-                if (!editable) return;
-                setIsDrawing(true);
-                paintCell(idx);
-              }}
-              onMouseEnter={() => {
-                if (editable && isDrawing) {
+          {Array.from({ length: FP_COLS * FP_ROWS }).map((_, idx) => {
+            const cellClass = `w-full h-full rounded-[1px] transition-colors duration-75 ${getCellStyle(
+              idx
+            )} ${editable ? 'hover:ring-1 hover:ring-emerald-400 focus:outline-none' : ''}`;
+
+            if (!editable) {
+              return <div key={idx} className={cellClass} aria-hidden="true" />;
+            }
+
+            return (
+              <button
+                key={idx}
+                type="button"
+                aria-label={`Cel ${COL_LABELS[idx % FP_COLS]}${Math.floor(idx / FP_COLS) + 1}`}
+                onMouseDown={() => {
+                  setIsDrawing(true);
                   paintCell(idx);
-                }
-              }}
-              onClick={() => {
-                if (editable) paintCell(idx);
-              }}
-              className={`w-full h-full rounded-[1px] transition-colors duration-75 ${getCellStyle(
-                idx
-              )} ${editable ? 'hover:ring-1 hover:ring-emerald-400 focus:outline-none' : 'cursor-default'}`}
-            />
-          ))}
+                }}
+                onMouseEnter={() => {
+                  if (isDrawing) {
+                    paintCell(idx);
+                  }
+                }}
+                onClick={() => paintCell(idx)}
+                className={cellClass}
+              />
+            );
+          })}
         </div>
       </div>
     </div>

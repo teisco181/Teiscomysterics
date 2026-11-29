@@ -35,6 +35,7 @@ import {
   MAP_COLS,
   MAP_ROWS,
   type AuthUser,
+  type CaseEditProposal,
   type CaseFile,
   type CommunityTemplate,
   type EvidenceItem,
@@ -43,7 +44,9 @@ import {
   type MapTemplate,
   type Person,
   type PlayerNote,
+  type ProposalStatus,
   type TerrainType,
+  type UserAccountSummary,
   type UserRole,
 } from './types.ts';
 import {
@@ -528,6 +531,7 @@ export async function signOutAccount(): Promise<void> {
 }
 
 export async function ensureUserProfile(fbUser: FirebaseUser): Promise<AuthUser> {
+  await fbUser.getIdToken().catch(() => undefined);
   const uid = fbUser.uid;
   const isBootstrappedAdmin =
     fbUser.email === BOOTSTRAP_ADMIN_EMAIL && fbUser.emailVerified;
@@ -598,13 +602,18 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<AuthUser>
       id: uid,
       username: displayName,
       role: effectiveRole,
+      isPrimaryAdmin: isBootstrappedAdmin,
       createdAt: new Date().toISOString(),
     };
   }
 
   const data = snap.data() as Record<string, unknown>;
   const resolvedRole: UserRole =
-    effectiveRole === 'admin' || data.role === 'admin' ? 'admin' : 'player';
+    effectiveRole === 'admin' || data.role === 'admin'
+      ? 'admin'
+      : data.role === 'editor'
+        ? 'editor'
+        : 'player';
 
   if (isBootstrappedAdmin && data.role !== 'admin') {
     try {
@@ -627,6 +636,7 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<AuthUser>
     id: uid,
     username: String(data.displayName ?? displayName),
     role: resolvedRole,
+    isPrimaryAdmin: isBootstrappedAdmin,
     createdAt: toIso(data.createdAt),
   };
 }
@@ -823,7 +833,7 @@ export function subscribeCases(
   onData: (cases: CaseFile[]) => void,
   onError: (err: Error) => void
 ): Unsubscribe {
-  if (user.role === 'admin') {
+  if (user.role === 'admin' || user.role === 'editor') {
     return onSnapshot(
       collection(db, 'cases'),
       (snap) => {
@@ -845,13 +855,32 @@ export function subscribeCases(
   return onSnapshot(
     collection(db, 'users', user.id, 'unlockedCases'),
     async (snap) => {
+      if (snap.metadata.hasPendingWrites) {
+        return;
+      }
       try {
         const loaded = await Promise.all(
           snap.docs.map(async (unlockDoc) => {
+            if (unlockDoc.metadata.hasPendingWrites) return null;
             const caseId = unlockDoc.id;
-            const pubSnap = await getDoc(doc(db, 'publishedCases', caseId));
-            if (!pubSnap.exists()) return null;
-            return hydrateCase(pubSnap.id, pubSnap.data() as Record<string, unknown>);
+            const pubRef = doc(db, 'publishedCases', caseId);
+            try {
+              const pubSnap = await getDoc(pubRef);
+              if (!pubSnap.exists()) return null;
+              return hydrateCase(pubSnap.id, pubSnap.data() as Record<string, unknown>);
+            } catch (docErr) {
+              const msg = docErr instanceof Error ? docErr.message : String(docErr);
+              if (
+                msg.includes('permission-denied') ||
+                msg.includes('Missing or insufficient permissions')
+              ) {
+                await new Promise((r) => globalThis.setTimeout(r, 400));
+                const retrySnap = await getDoc(pubRef);
+                if (!retrySnap.exists()) return null;
+                return hydrateCase(retrySnap.id, retrySnap.data() as Record<string, unknown>);
+              }
+              throw docErr;
+            }
           })
         );
         const list = loaded
@@ -1096,7 +1125,22 @@ export async function redeemCaseCodeInFirestore(
   }
 
   try {
-    const pubSnap = await getDoc(doc(db, 'publishedCases', matchedCaseId));
+    const pubRef = doc(db, 'publishedCases', matchedCaseId);
+    let pubSnap;
+    try {
+      pubSnap = await getDoc(pubRef);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (
+        msg.includes('permission-denied') ||
+        msg.includes('Missing or insufficient permissions')
+      ) {
+        await new Promise((r) => globalThis.setTimeout(r, 350));
+        pubSnap = await getDoc(pubRef);
+      } else {
+        throw firstErr;
+      }
+    }
     if (!pubSnap.exists()) {
       throw new Error('Dit dossier is momenteel niet gepubliceerd voor spelers.');
     }
@@ -1321,3 +1365,329 @@ export async function importBackupToFirestore(
 
   return { casesAdded, mapsAdded, communitiesAdded };
 }
+
+function hydrateUserAccount(id: string, data: Record<string, unknown>): UserAccountSummary {
+  const rawRole = data.role;
+  const role: UserRole =
+    rawRole === 'admin' ? 'admin' : rawRole === 'editor' ? 'editor' : 'player';
+  return {
+    uid: String(data.uid ?? id),
+    displayName: String(data.displayName ?? 'Gebruiker'),
+    role,
+    createdAt: toIso(data.createdAt),
+    updatedAt: toIso(data.updatedAt),
+  };
+}
+
+export function subscribeUsers(
+  onData: (users: UserAccountSummary[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'users'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => hydrateUserAccount(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName, 'nl'));
+      onData(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'users');
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function updateUserRoleInFirestore(
+  targetUid: string,
+  nextRole: UserRole
+): Promise<void> {
+  const safeUid = sanitizeId(targetUid, 'uid');
+  const userRef = doc(db, 'users', safeUid);
+  let snap;
+  try {
+    snap = await withTimeout(getDoc(userRef), 'gebruiker ophalen');
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${safeUid}`);
+  }
+
+  if (!snap.exists()) {
+    throw new Error('Gebruikersprofiel niet gevonden in Firestore.');
+  }
+
+  const data = snap.data() as Record<string, unknown>;
+  try {
+    await withTimeout(
+      setDoc(userRef, {
+        uid: safeUid,
+        displayName: clampStr(data.displayName ?? 'Gebruiker', 80),
+        role: nextRole,
+        createdAt: data.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      'rol bijwerken'
+    );
+
+    const adminRef = doc(db, 'admins', safeUid);
+    if (nextRole === 'admin') {
+      await withTimeout(
+        setDoc(adminRef, {
+          uid: safeUid,
+          createdAt: serverTimestamp(),
+        }),
+        'beheerdersrechten opslaan'
+      );
+    } else {
+      await deleteDoc(adminRef).catch(() => undefined);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${safeUid}`);
+  }
+}
+
+function hydrateCaseProposal(id: string, data: Record<string, unknown>): CaseEditProposal {
+  const rawStatus = data.status;
+  const status: ProposalStatus =
+    rawStatus === 'approved'
+      ? 'approved'
+      : rawStatus === 'rejected'
+        ? 'rejected'
+        : 'pending';
+  const caseId = String(data.caseId ?? '');
+  const rawProposed =
+    data.proposedCase && typeof data.proposedCase === 'object'
+      ? (data.proposedCase as Record<string, unknown>)
+      : {};
+  const hydratedProposed = hydrateCase(caseId || String(rawProposed.id ?? 'case'), rawProposed);
+  return {
+    id,
+    caseId: caseId || hydratedProposed.id,
+    targetTitle: String(data.targetTitle ?? hydratedProposed.title),
+    targetCode: String(data.targetCode ?? hydratedProposed.code),
+    submittedByUid: String(data.submittedByUid ?? ''),
+    submittedByName: String(data.submittedByName ?? 'Co-maker'),
+    summary: String(data.summary ?? ''),
+    status,
+    proposedCase: hydratedProposed,
+    reviewNote: String(data.reviewNote ?? ''),
+    reviewedByUid: String(data.reviewedByUid ?? ''),
+    createdAt: toIso(data.createdAt),
+    updatedAt: toIso(data.updatedAt),
+  };
+}
+
+export function subscribeCaseProposals(
+  onData: (proposals: CaseEditProposal[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'caseProposals'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => hydrateCaseProposal(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      onData(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'caseProposals');
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function submitCaseProposalToFirestore(
+  caseFile: CaseFile,
+  user: AuthUser,
+  summary: string
+): Promise<CaseEditProposal> {
+  const safeCaseId = sanitizeId(caseFile.id, 'case');
+  const proposalId = sanitizeId(
+    `prop-${safeCaseId}-${Date.now().toString(36)}`,
+    'prop'
+  );
+  const nowIso = new Date().toISOString();
+
+  // Strip undefined properties cleanly before storing inside proposedCase map
+  const cleanCaseSnapshot = JSON.parse(
+    JSON.stringify({
+      ...caseFile,
+      id: safeCaseId,
+      code: clampStr(caseFile.code.trim() || 'ZAAK-001', 64),
+      joinCode: clampStr((caseFile.joinCode ?? caseFile.code).trim() || 'ZAAK-001', 64),
+      title: clampStr(caseFile.title.trim() || 'Nieuw Mysterie Dossier', 140),
+      townName: clampStr(caseFile.townName.trim() || 'Nieuw Dorp', 100),
+      subtitle: clampStr(caseFile.subtitle ?? '', 200),
+      briefing: clampStr(caseFile.briefing ?? '', 15000),
+      printedDossierGuide: clampStr(caseFile.printedDossierGuide ?? '', 5000),
+      locations: serializeLocations(caseFile.locations),
+      createdAt: caseFile.createdAt || nowIso,
+      updatedAt: nowIso,
+    })
+  ) as Record<string, unknown>;
+
+  const cleanSummary = clampStr(
+    summary.trim() || 'Zaakaanpassing ingediend vanuit Maker Studio',
+    1000
+  );
+  const submitterName = clampStr(user.username || 'Co-maker', 80);
+
+  try {
+    await withTimeout(
+      setDoc(doc(db, 'caseProposals', proposalId), {
+        id: proposalId,
+        caseId: safeCaseId,
+        targetTitle: String(cleanCaseSnapshot.title),
+        targetCode: String(cleanCaseSnapshot.code),
+        submittedByUid: sanitizeId(user.id, 'uid'),
+        submittedByName: submitterName,
+        summary: cleanSummary,
+        status: 'pending',
+        proposedCase: cleanCaseSnapshot,
+        reviewNote: '',
+        reviewedByUid: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      'wijzigingsvoorstel indienen'
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `caseProposals/${proposalId}`);
+  }
+
+  return {
+    id: proposalId,
+    caseId: safeCaseId,
+    targetTitle: String(cleanCaseSnapshot.title),
+    targetCode: String(cleanCaseSnapshot.code),
+    submittedByUid: user.id,
+    submittedByName: submitterName,
+    summary: cleanSummary,
+    status: 'pending',
+    proposedCase: {
+      ...caseFile,
+      id: safeCaseId,
+      updatedAt: nowIso,
+    },
+    reviewNote: '',
+    reviewedByUid: '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function approveCaseProposalInFirestore(
+  proposal: CaseEditProposal,
+  adminUid: string,
+  reviewNote = ''
+): Promise<CaseFile> {
+  const savedCase = await saveCaseToFirestore(
+    proposal.proposedCase,
+    adminUid,
+    false
+  );
+  const propRef = doc(db, 'caseProposals', sanitizeId(proposal.id, 'prop'));
+  let existingCreatedAt: unknown = serverTimestamp();
+  try {
+    const snap = await getDoc(propRef);
+    if (snap.exists()) {
+      existingCreatedAt =
+        (snap.data() as Record<string, unknown>).createdAt ?? serverTimestamp();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `caseProposals/${proposal.id}`);
+  }
+
+  const cleanCaseMap = JSON.parse(JSON.stringify(proposal.proposedCase)) as Record<
+    string,
+    unknown
+  >;
+
+  try {
+    await withTimeout(
+      setDoc(propRef, {
+        id: sanitizeId(proposal.id, 'prop'),
+        caseId: sanitizeId(proposal.caseId, 'case'),
+        targetTitle: clampStr(proposal.targetTitle, 140),
+        targetCode: clampStr(proposal.targetCode, 64),
+        submittedByUid: sanitizeId(proposal.submittedByUid, 'uid'),
+        submittedByName: clampStr(proposal.submittedByName || 'Co-maker', 80),
+        summary: clampStr(proposal.summary, 1000),
+        status: 'approved',
+        proposedCase: cleanCaseMap,
+        reviewNote: clampStr(reviewNote.trim(), 1000),
+        reviewedByUid: sanitizeId(adminUid, 'uid'),
+        createdAt: existingCreatedAt,
+        updatedAt: serverTimestamp(),
+      }),
+      'voorstel goedkeuren'
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `caseProposals/${proposal.id}`);
+  }
+
+  return savedCase;
+}
+
+export async function rejectCaseProposalInFirestore(
+  proposal: CaseEditProposal,
+  adminUid: string,
+  reviewNote = ''
+): Promise<void> {
+  const propRef = doc(db, 'caseProposals', sanitizeId(proposal.id, 'prop'));
+  let existingCreatedAt: unknown = serverTimestamp();
+  try {
+    const snap = await getDoc(propRef);
+    if (snap.exists()) {
+      existingCreatedAt =
+        (snap.data() as Record<string, unknown>).createdAt ?? serverTimestamp();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `caseProposals/${proposal.id}`);
+  }
+
+  const cleanCaseMap = JSON.parse(JSON.stringify(proposal.proposedCase)) as Record<
+    string,
+    unknown
+  >;
+
+  try {
+    await withTimeout(
+      setDoc(propRef, {
+        id: sanitizeId(proposal.id, 'prop'),
+        caseId: sanitizeId(proposal.caseId, 'case'),
+        targetTitle: clampStr(proposal.targetTitle, 140),
+        targetCode: clampStr(proposal.targetCode, 64),
+        submittedByUid: sanitizeId(proposal.submittedByUid, 'uid'),
+        submittedByName: clampStr(proposal.submittedByName || 'Co-maker', 80),
+        summary: clampStr(proposal.summary, 1000),
+        status: 'rejected',
+        proposedCase: cleanCaseMap,
+        reviewNote: clampStr(reviewNote.trim(), 1000),
+        reviewedByUid: sanitizeId(adminUid, 'uid'),
+        createdAt: existingCreatedAt,
+        updatedAt: serverTimestamp(),
+      }),
+      'voorstel afwijzen'
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `caseProposals/${proposal.id}`);
+  }
+}
+
+export async function deleteCaseProposalFromFirestore(
+  proposalId: string
+): Promise<void> {
+  const safeId = sanitizeId(proposalId, 'prop');
+  try {
+    await deleteDoc(doc(db, 'caseProposals', safeId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `caseProposals/${safeId}`);
+  }
+}
+
