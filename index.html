@@ -37,7 +37,63 @@
     </style>
   </head>
   <body class="bg-slate-50 text-slate-900 dark:bg-[#080C10] dark:text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="boot-loader"
+        style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;"
+      >
+        <div style="max-width:380px;width:100%;text-align:center;border:1px solid rgba(51,65,85,0.6);background:#0F151D;border-radius:12px;padding:24px;color:#E2E8F0;">
+          <div style="font-weight:700;font-size:16px;color:#FFFFFF;margin-bottom:6px;">
+            Teiscomysterics
+          </div>
+          <div id="boot-status" style="font-size:13px;color:#94A3B8;">
+            Systeem wordt geladen...
+          </div>
+          <button
+            id="boot-retry"
+            type="button"
+            onclick="window.location.reload()"
+            style="display:none;margin:14px auto 0 auto;padding:8px 14px;font-size:12px;font-weight:600;border-radius:8px;border:none;cursor:pointer;background:#059669;color:#FFFFFF;"
+          >
+            Pagina opnieuw laden
+          </button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var showBootError = function (msg) {
+          var statusEl = document.getElementById('boot-status');
+          var retryBtn = document.getElementById('boot-retry');
+          if (statusEl && document.getElementById('boot-loader')) {
+            statusEl.textContent = msg;
+            statusEl.style.color = '#FDA4AF';
+          }
+          if (retryBtn && document.getElementById('boot-loader')) {
+            retryBtn.style.display = 'inline-block';
+          }
+        };
+        window.addEventListener(
+          'error',
+          function (ev) {
+            if (document.getElementById('boot-loader')) {
+              var msg =
+                (ev && ev.message) ||
+                'Een onderdeel kon niet worden geladen. Klik op Pagina opnieuw laden.';
+              showBootError(msg);
+            }
+          },
+          true
+        );
+        window.setTimeout(function () {
+          if (document.getElementById('boot-loader')) {
+            showBootError(
+              'Het laden duurt langer dan verwacht. Ververs de pagina om opnieuw te verbinden.'
+            );
+          }
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

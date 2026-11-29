@@ -156,10 +156,13 @@ const rootElement = document.getElementById('root');
 async function bootstrap(): Promise<void> {
   if (!rootElement) return;
 
-  let mounted = false;
+  let rendered = false;
+
+  const isBootPending = () =>
+    !rendered || Boolean(document.getElementById('boot-loader')) || rootElement.childElementCount === 0;
 
   window.addEventListener('error', (event) => {
-    if (!mounted && rootElement.childElementCount === 0) {
+    if (isBootPending()) {
       renderPlainFatalScreen(
         rootElement,
         event.message || 'Onverwachte scriptfout tijdens het opstarten.'
@@ -168,7 +171,7 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener('unhandledrejection', (event) => {
-    if (!mounted && rootElement.childElementCount === 0) {
+    if (isBootPending()) {
       const reason =
         event.reason instanceof Error
           ? event.reason.message
@@ -179,12 +182,14 @@ async function bootstrap(): Promise<void> {
 
   try {
     const { default: App } = await import('./App.tsx');
-    mounted = true;
-    createRoot(rootElement).render(
+    rootElement.replaceChildren();
+    const root = createRoot(rootElement);
+    root.render(
       <AppErrorBoundary>
         <App />
       </AppErrorBoundary>
     );
+    rendered = true;
   } catch (err) {
     const msg =
       err instanceof Error
